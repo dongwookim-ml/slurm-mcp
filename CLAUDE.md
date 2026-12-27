@@ -48,12 +48,12 @@ The entire server lives in `server.py` (~530 lines). It uses the `FastMCP` frame
 
 ### Key design decisions
 
-- **Storage policy enforcement** is built into `write_file`: writes to `/home1/` are checked against data extensions (`.pt`, `.safetensors`, `.csv`, etc.) and data directory names (`datasets`, `models`, etc.). Violations produce warnings; callers must pass `force=True` to override.
+- **Storage policy enforcement** is built into `write_file`: writes under `SLURM_MCP_HOME_DIR` are checked against data extensions (`.pt`, `.safetensors`, `.csv`, etc.) and data directory names (`datasets`, `models`, etc.). Violations produce warnings; callers must pass `force=True` to override.
 - **`_run()` has a default 60s timeout**. `run_command` allows up to 300s. All subprocess calls are async.
 - **`run_command` blocks dangerous patterns** like `rm -rf /`, `mkfs`, etc.
 - **`submit_job` supports inline scripts**: if `script_content` is provided instead of `script_path`, it writes a temp file to the working directory.
 - **Preamble injection**: when `SLURM_MCP_PREAMBLE` is set, its contents are prepended after the shebang of inline `script_content` (not applied to `script_path` — that file is owned by the caller).
-- **Auto-QOS**: when `partition` is in `HPGPU_PARTITIONS` and `extra_args` contains no `--qos` / `-q`, `--qos=hpgpu` is injected. Extend `HPGPU_PARTITIONS` when cluster policy changes.
+- **Auto-QOS**: when `partition` is a key of `PARTITION_QOS` and `extra_args` contains no `--qos` / `-q`, that partition's QOS is injected. Update `PARTITION_QOS` when cluster policy changes.
 
 ## Configuration
 
@@ -61,9 +61,9 @@ All paths are configurable via environment variables:
 
 | Env Var | Default | Description |
 |---------|---------|-------------|
-| `SLURM_MCP_HOME_DIR` | `/home1/$USER` | Home directory (quota-limited) |
-| `SLURM_MCP_DATA_DIR` | `/home/$USER` | Data storage (datasets, models) |
-| `SLURM_MCP_SCRATCH_DIR` | `/scratch` | Temporary staging |
+| `SLURM_MCP_HOME_DIR` | `/loginN-data/$USER` | Job-visible home (quota-limited) |
+| `SLURM_MCP_DATA_DIR` | `/data-store1/$USER` | Data storage (datasets, models) |
+| `SLURM_MCP_SCRATCH_DIR` | `/login-scratch` | Temporary staging |
 | `SLURM_MCP_HOME_QUOTA_GB` | `500` | Home directory quota for warnings |
 | `SLURM_MCP_PREAMBLE` | *(empty)* | Shell lines injected after shebang of inline job scripts |
 
@@ -86,13 +86,13 @@ These rules are specific to the ai2 cluster and are encoded in `server.py`. Upda
 | `A6000`, `RTX4090`, `L40S`, `RTX6000ADA`, `RTX3090`, `RTX2080Ti`, `TITANRTX` | `normal` (default) | |
 | `H200`, `H200-ZT`, `H200-ZT-PCIe` | **unclear** | Verify QOS before submitting |
 
-`HPGPU_PARTITIONS` in `server.py` holds the set of partitions that trigger auto-injection of `--qos=hpgpu` in `submit_job`. The A100-40GB-PCIe partition is intentionally **excluded** from this set.
+`PARTITION_QOS` in `server.py` maps partitions to the QOS `submit_job` injects: `hpgpu` for A100 SXM4, H200, and B200; `4a100` for `4A100`; `nogpu` for `cpu-max*`. `A100-40GB-PCIe` and the other GPU partitions use the default `normal` and are intentionally absent.
 
 ### Storage layout
 
-- `/home1/$USER` — quota-limited home (~500 GB). For code, configs, small logs. Storage policy warns when writing data files here.
-- `/home/$USER` — data storage. For datasets, model weights, checkpoints, archives.
-- `/scratch` — temporary staging.
+- `/loginN-data/$USER` — quota-limited (500 GB, 200k files), mounted as `$HOME` on GPU nodes. For code, envs, configs, small logs. Storage policy warns when writing data files here.
+- `/data-store1/$USER` — data storage. For datasets, model weights, checkpoints, archives.
+- `/login-scratch` — temporary staging on the login node.
 
 ### Manual usage reference
 

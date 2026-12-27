@@ -9,7 +9,7 @@ The server runs on your cluster's login node and exposes Slurm operations, file 
 - **Job Management** — submit (`sbatch`), list (`squeue`), cancel (`scancel`), status (`sacct`), and tail output
 - **Job Watcher** — background polling that records terminal state in-process (inspect via `list_watches`)
 - **Preamble Injection** — prepend module loads / env setup into every inline job script
-- **Auto-QOS** — automatic `--qos=hpgpu` when targeting partitions that require it
+- **Auto-QOS** — automatic `--qos` (`hpgpu`, `4a100`, `nogpu`) when targeting partitions that require it
 - **File Operations** — read, write, edit, search, and delete files with storage policy enforcement
 - **Cluster Info** — partition overview, node states, GPU availability
 - **Shell Access** — run arbitrary commands with safety guardrails
@@ -65,21 +65,22 @@ Once configured, Claude Code can directly interact with your cluster:
 
 ## Configuration
 
-> Targeted at the **ai2 HPC cluster** — partition names and QOS rules are baked into the code (see `HPGPU_PARTITIONS` in `server.py` and the QOS policy notes in `CLAUDE.md`). Paths below are configurable, but the cluster-specific assumptions are not.
+> Targeted at the **ai2 HPC cluster** — partition names and QOS rules are baked into the code (see `PARTITION_QOS` in `server.py` and the QOS policy notes in `CLAUDE.md`). Paths below are configurable, but the cluster-specific assumptions are not.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SLURM_MCP_HOME_DIR` | `/home1/$USER` | Home directory (quota-limited) |
-| `SLURM_MCP_DATA_DIR` | `/home/$USER` | Data storage directory |
-| `SLURM_MCP_SCRATCH_DIR` | `/scratch` | Temporary staging area |
+| `SLURM_MCP_HOME_DIR` | `/loginN-data/$USER` | Job-visible home (quota-limited) |
+| `SLURM_MCP_DATA_DIR` | `/data-store1/$USER` | Data storage directory |
+| `SLURM_MCP_SCRATCH_DIR` | `/login-scratch` | Temporary staging area |
 | `SLURM_MCP_HOME_QUOTA_GB` | `500` | Home quota threshold for warnings |
 | `SLURM_MCP_PREAMBLE` | *(empty)* | Shell lines injected after the shebang into inline job scripts (e.g. `module load cuda/12.1\nsource ~/.venv/bin/activate`) |
 
 ### Auto-QOS
 
-When `submit_job` targets a partition in `{A100-40GB, A100-80GB, 4A100}` and no
-`--qos` appears in `extra_args`, `--qos=hpgpu` is added automatically. Pass
-`--qos=<other>` in `extra_args` to override.
+When `submit_job` targets a partition listed in `PARTITION_QOS` and no `--qos`
+appears in `extra_args`, that partition's QOS is added automatically: `hpgpu` for
+the A100 SXM4, H200, and B200 partitions, `4a100` for `4A100`, and `nogpu` for
+the `cpu-max*` partitions. Pass `--qos=<other>` in `extra_args` to override.
 
 ### Watchers
 

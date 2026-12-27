@@ -6,8 +6,10 @@ Via SSH:       ssh user@cluster "cd /path/to/slurm-mcp && .venv/bin/python serve
 """
 
 import asyncio
+import re
 import os
 import shlex
+import socket
 import tempfile
 import time
 from pathlib import Path
@@ -19,9 +21,13 @@ from mcp.server.fastmcp import FastMCP
 # Configuration
 # ---------------------------------------------------------------------------
 USER = os.environ.get("USER", "unknown")
-HOME_DIR = os.environ.get("SLURM_MCP_HOME_DIR", f"/home1/{USER}")
-DATA_DIR = os.environ.get("SLURM_MCP_DATA_DIR", f"/home/{USER}")
-SCRATCH_DIR = os.environ.get("SLURM_MCP_SCRATCH_DIR", "/scratch")
+# gsai-login-N keeps job-visible files in /loginN-data (mounted as $HOME on GPU
+# nodes) and bulk data in /data-store1. The SSD home /loginN-home is not
+# visible to jobs, so it is never the default.
+_LOGIN_N = (re.findall(r"gsai-login-(\d+)", socket.gethostname()) or ["2"])[0]
+HOME_DIR = os.environ.get("SLURM_MCP_HOME_DIR", f"/login{_LOGIN_N}-data/{USER}")
+DATA_DIR = os.environ.get("SLURM_MCP_DATA_DIR", f"/data-store1/{USER}")
+SCRATCH_DIR = os.environ.get("SLURM_MCP_SCRATCH_DIR", "/login-scratch")
 HOME_QUOTA_GB = int(os.environ.get("SLURM_MCP_HOME_QUOTA_GB", "500"))
 
 # Shell lines injected into inline job scripts after the shebang. Use for
@@ -29,9 +35,15 @@ HOME_QUOTA_GB = int(os.environ.get("SLURM_MCP_HOME_QUOTA_GB", "500"))
 # script_path.
 PREAMBLE = os.environ.get("SLURM_MCP_PREAMBLE", "").strip()
 
-# Partitions that require --qos=hpgpu on this cluster. Auto-injected when
-# a caller targets one without specifying --qos in extra_args.
-HPGPU_PARTITIONS = {"A100-40GB", "A100-80GB", "4A100"}
+# Partitions whose QOS is not the default `normal`. Auto-injected when a
+# caller targets one without specifying --qos in extra_args.
+PARTITION_QOS = {
+    **dict.fromkeys(
+        ["A100-40GB", "A100-80GB", "H200", "H200-ZT", "H200-PCIe-ZT", "B200-ZT"],
+        "hpgpu"),
+    "4A100": "4a100",
+    **dict.fromkeys(["cpu-max8", "cpu-max10", "cpu-max24"], "nogpu"),
+}
 
 # Terminal sacct states — stop polling once a watched job reaches one.
 TERMINAL_STATES = {
@@ -57,10 +69,18 @@ mcp = FastMCP("slurm-cluster")
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _resolve(p: str) -> Path:
+    """Resolve a user-supplied path. '~' and relative paths are taken against
+    HOME_DIR, the job-visible home, not the login SSD home or the server cwd."""
+    if p == "~" or p.startswith("~/"):
+        p = HOME_DIR + p[1:]
+    return (Path(HOME_DIR) / p).resolve()
+
+
 def _storage_warnings(file_path: str, content_size: int = 0) -> list[str]:
     """Return storage-policy warnings for a proposed write."""
     warnings: list[str] = []
-    path = Path(file_path).resolve()
+    path = _resolve(file_path)
 
     if not str(path).startswith(HOME_DIR):
         return warnings
@@ -178,15 +198,15 @@ async def submit_job(
         if PREAMBLE:
             script_content = _inject_preamble(script_content)
             injected_notes.append("preamble injected")
-        tmp_dir = working_dir or HOME_DIR
+        tmp_dir = str(_resolve(working_dir)) if working_dir else HOME_DIR
         fd, tmp_path = tempfile.mkstemp(suffix=".sh", dir=tmp_dir, prefix="slurm_job_")
         with os.fdopen(fd, "w") as f:
             f.write(script_content)
         os.chmod(tmp_path, 0o755)
         script_path = tmp_path
 
-    # Auto-inject --qos=hpgpu for partitions that require it
-    auto_qos = partition in HPGPU_PARTITIONS and not _has_qos_flag(extra_args)
+    # Auto-inject the QOS for partitions that require one
+    auto_qos = None if _has_qos_flag(extra_args) else PARTITION_QOS.get(partition)
 
     # Build sbatch command
     cmd: list[str] = ["sbatch"]
@@ -195,8 +215,8 @@ async def submit_job(
     if partition:
         cmd += ["--partition", partition]
     if auto_qos:
-        cmd += ["--qos", "hpgpu"]
-        injected_notes.append(f"auto --qos=hpgpu for partition {partition}")
+        cmd += ["--qos", auto_qos]
+        injected_notes.append(f"auto --qos={auto_qos} for partition {partition}")
     if gpus:
         cmd += ["--gpus", gpus]
     cmd += ["--nodes", str(nodes), "--ntasks", str(ntasks)]
@@ -207,7 +227,7 @@ async def submit_job(
     if error:
         cmd += ["--error", error]
     if working_dir:
-        cmd += ["--chdir", working_dir]
+        cmd += ["--chdir", str(_resolve(working_dir))]
     if extra_args:
         cmd += shlex.split(extra_args)
     cmd.append(script_path)
@@ -534,7 +554,7 @@ async def read_file(
 
     Returns content with line numbers. Use offset/limit for large files.
     """
-    path = Path(file_path).resolve()
+    path = _resolve(file_path)
 
     if not path.exists():
         return f"Not found: {path}"
@@ -572,7 +592,7 @@ async def write_file(file_path: str, content: str, force: bool = False) -> str:
 
     If a policy warning is raised, set ``force=True`` to write anyway.
     """
-    path = Path(file_path).resolve()
+    path = _resolve(file_path)
     warnings = _storage_warnings(str(path), len(content.encode()))
 
     if warnings and not force:
@@ -605,7 +625,7 @@ async def edit_file(
 
     Set ``replace_all=True`` to replace every occurrence.
     """
-    path = Path(file_path).resolve()
+    path = _resolve(file_path)
     if not path.exists():
         return f"File not found: {path}"
 
@@ -628,9 +648,9 @@ async def edit_file(
 
 @mcp.tool()
 async def disk_usage(path: Optional[str] = None) -> str:
-    """Check disk usage. Defaults to home & data directories.
+    """Show quota (space and file counts) for the homes and the data store.
 
-    Useful for monitoring the 500 GB home-directory quota.
+    Pass ``path`` to also get ``du -sh`` for one directory.
     """
     results: list[str] = []
 
@@ -639,16 +659,12 @@ async def disk_usage(path: Optional[str] = None) -> str:
     if rc == 0 and out:
         results.append(f"Quota:\n{out}")
 
-    # Specific path
-    target = path or HOME_DIR
-    out, _, rc = await _run(f"du -sh {shlex.quote(target)} 2>/dev/null", timeout=30)
-    if rc == 0 and out:
-        results.append(f"Usage ({target}): {out.split()[0]}")
-
-    if (path is None) or (path != DATA_DIR):
-        out, _, rc = await _run(f"du -sh {shlex.quote(DATA_DIR)} 2>/dev/null", timeout=30)
+    # du walks the tree and is slow on the homes, so run it only on request
+    if path:
+        target = str(_resolve(path))
+        out, _, rc = await _run(f"du -sh {shlex.quote(target)} 2>/dev/null", timeout=120)
         if rc == 0 and out:
-            results.append(f"Usage ({DATA_DIR}): {out.split()[0]}")
+            results.append(f"Usage ({target}): {out.split()[0]}")
 
     return "\n".join(results) if results else "Could not determine disk usage."
 
@@ -671,7 +687,7 @@ async def search_files(
     this glob (e.g. '*.py'). Ignored for filename search.
     ``max_results``: cap the number of results (default 50).
     """
-    base = directory or HOME_DIR
+    base = str(_resolve(directory)) if directory else HOME_DIR
     if not Path(base).is_dir():
         return f"Directory not found: {base}"
 
@@ -712,10 +728,11 @@ async def delete_file(
     Set ``recursive=True`` to remove a directory and its contents.
     Set ``force=True`` to confirm the deletion (required).
     """
-    path = Path(file_path).resolve()
+    path = _resolve(file_path)
 
     # Block deletion of critical root-level directories
-    protected = {HOME_DIR, DATA_DIR, SCRATCH_DIR, "/", "/home", "/home1", "/tmp"}
+    protected = {HOME_DIR, DATA_DIR, SCRATCH_DIR, "/", "/data-store1", "/tmp",
+                 f"/login{_LOGIN_N}-data", f"/login{_LOGIN_N}-home"}
     if str(path) in protected:
         return f"Refused: cannot delete protected path '{path}'."
 
@@ -778,7 +795,7 @@ async def run_command(
         if pat in command:
             return f"Refused: command contains dangerous pattern '{pat}'."
 
-    stdout, stderr, rc = await _run(command, cwd=working_dir or HOME_DIR, timeout=timeout)
+    stdout, stderr, rc = await _run(command, cwd=str(_resolve(working_dir)) if working_dir else HOME_DIR, timeout=timeout)
     parts = [f"exit code: {rc}"]
     if stdout:
         parts.append(f"stdout:\n{stdout}")
@@ -794,7 +811,7 @@ async def sync_code(
     remote: str = "origin",
 ) -> str:
     """Git-pull a repository on the cluster to sync latest changes."""
-    p = Path(repo_path).resolve()
+    p = _resolve(repo_path)
     if not (p / ".git").exists():
         return f"{p} is not a git repository."
 
@@ -819,32 +836,59 @@ async def sync_code(
     return f"Repository synced.\n\nRecent commits:\n{log}"
 
 
+_USABLE_STATES = {"idle", "mix", "alloc"}
+
+
+def _summarize_gpus(sinfo_out: str) -> list[str]:
+    """Aggregate `sinfo -N -O NodeList,Partition,StateCompact,Gres,GresUsed`
+    rows into one line per GPU partition."""
+    rows: dict[str, dict] = {}
+    for line in sinfo_out.splitlines():
+        f = line.split()
+        if len(f) < 5 or f[1].startswith("cpu-"):
+            continue
+        node, part, state, gres, used = f[:5]
+        tot = re.search(r"gpu:([^:]+):(\d+)", gres)
+        use = re.search(r"gpu:[^:]+:(\d+)", used)
+        if not tot:
+            continue
+        r = rows.setdefault(part.rstrip("*"), {"types": [], "total": 0, "free": 0, "nodes": 0, "off": 0, "free_nodes": []})
+        if tot.group(1) not in r["types"]:
+            r["types"].append(tot.group(1))
+        r["nodes"] += 1
+        if state.rstrip("*-~#") not in _USABLE_STATES or state.endswith("*"):
+            r["off"] += 1
+            continue
+        free = int(tot.group(2)) - (int(use.group(1)) if use else 0)
+        r["total"] += int(tot.group(2))
+        r["free"] += free
+        if free:
+            r["free_nodes"].append(f"{node}:{free}")
+    out = []
+    for part, r in rows.items():
+        out.append(
+            f"{part} | {'/'.join(r['types'])} | {r['free']}/{r['total']} | "
+            f"{r['nodes']} ({r['off']} off) | {' '.join(r['free_nodes']) or '-'}"
+        )
+    return out
+
+
 @mcp.tool()
 async def cluster_info() -> str:
-    """Show Slurm cluster overview: partitions, nodes, GPU availability."""
-    parts: list[str] = []
+    """Show free GPUs per partition and which nodes have them.
 
-    out, _, rc = await _run("sinfo --format='%P|%a|%l|%D|%T|%G' --noheader")
-    if rc == 0 and out:
-        parts.append("=== Partitions ===")
-        parts.append("Partition | Avail | TimeLimit | Nodes | State | Gres")
-        parts.append("-" * 80)
-        for line in out.splitlines():
-            if line.strip():
-                parts.append(" | ".join(f.strip() for f in line.split("|")))
-
-    out, _, rc = await _run(
-        "sinfo -N --format='%N|%P|%T|%c|%m|%G' --noheader"
+    Free counts ignore memory and CPU limits and pending jobs, so a free GPU
+    is not a guarantee that a job starts at once.
+    """
+    out, err, rc = await _run(
+        "sinfo -h -N -O 'NodeList:12,Partition:20,StateCompact:12,Gres:40,GresUsed:60'"
     )
-    if rc == 0 and out:
-        parts.append("\n=== Nodes ===")
-        parts.append("Node | Partition | State | CPUs | Mem(MB) | Gres")
-        parts.append("-" * 80)
-        for line in out.splitlines()[:50]:
-            if line.strip():
-                parts.append(" | ".join(f.strip() for f in line.split("|")))
-
-    return "\n".join(parts) if parts else "Could not retrieve cluster info."
+    if rc != 0 or not out:
+        return f"Could not retrieve cluster info. {err}".strip()
+    return "\n".join(
+        ["Partition | GPU | Free/Total on usable nodes | Nodes | Free GPUs by node", "-" * 80]
+        + _summarize_gpus(out)
+    )
 
 
 # ===================================================================
